@@ -1,11 +1,11 @@
 # Belgium Pilot — Prospect Validation Pipeline
 ### README 
 
-> **What this is:** A local Python pipeline that validates the prospect data quality for the Belgium market. It cross-matches SellFi records against KBO (Belgian business registry) and OSM (OpenStreetMap), tags every record with a status, and produces four output lists. 
+> **What this is:** A local Python pipeline that validates prospect data quality for the Belgian market. It cross-matches SellFi records against KBO (Belgian business registry) and Google Maps Places API, tags every record with a combined status, and produces three output lists.
 >
 > **Who runs this:** You, locally.
 > **Language:** Python 3.10+
-> **Cost to run pilot:** ~€0–20 (Google Maps API only fires on unresolved records)
+> **Cost to run:** ~$0 for records with existing GM data in the export; ~$0.017 per Google Places API call for records without it. Run `simulate_stage2_gm.py` to test the full pipeline without spending any API credits.
 
 ---
 
@@ -17,37 +17,28 @@
 4. [Data Inputs You Need to Prepare](#4-data-inputs-you-need-to-prepare)
 5. [Pipeline Stages — Exact Logic](#5-pipeline-stages--exact-logic)
 6. [Matching Technique — How It Works](#6-matching-technique--how-it-works)
-7. [Decision Tree — All Scenarios](#7-decision-tree--all-scenarios)
+7. [Combined Tag System](#7-combined-tag-system)
 8. [Output Specifications](#8-output-specifications)
 9. [How to Run](#9-how-to-run)
-10. [What to Ask Claude Code to Build](#10-what-to-ask-claude-code-to-build)
-11. [API Keys and Credentials](#11-api-keys-and-credentials)
-12. [Known Limitations for the Pilot](#12-known-limitations-for-the-pilot)
+10. [API Keys and Credentials](#10-api-keys-and-credentials)
+11. [Known Limitations](#11-known-limitations)
 
 ---
 
 ## 1. Project Goal
 
-The Belgium pilot is a **zero-budget proof of concept running Stages 0–4 only** — entirely free sources. Stage 5 (Google Maps new API calls) is deliberately excluded until budget is approved. The pilot uses `gm_business_status` already in SellFi for closure checks — no new GM calls needed.
+The Belgium pilot validates the prospect data quality for the full Belgian market. It answers three questions using KBO and Google Maps:
 
-The pilot answers four questions without spending anything:
+1. **Stale record count** — How many SellFi records are closed venues still marked active, inflating our metrics? (Archive Queue)
+2. **Net-new prospect count** — How many active venues in KBO have never been in SellFi? (Import Batch)
+3. **Rep review count** — How many KBO prospects need a human check before action? (Review List)
 
-1. **Whitespace count** — How many venues exist in KBO that are not in SellFi at all? (Layer 2 — `KBO_MISSING` tag count)
-2. **Stale record count** — How many SellFi records are stale closed venues inflating our metrics? (B-scenario count)
-3. **Corrected Visibility %** — A credible coverage % for Belgium once stale records are removed. (Layer 1 metric)
-4. **Budget justification** — Once whitespace is proven with real numbers, the cost of Stage 5 GM enrichment becomes a justified investment rather than a speculative request.
-
-
-**The stakeholder narrative the pilot should produce:**
-> *"In Belgium, KBO shows **[KBO total]** active on-trade venues. Our system currently knows
-> **[SellFi minus B-scenarios]** of them — **[Visibility %]** coverage. That means
-> **[KBO_MISSING count]** venues have never been in our system. We identified
-> **[KBO_MISSING_OSM_FOUND count]** of them with high confidence, spot-checked **[N]**
-> manually — **[M]** were real, open, beer-relevant. Additionally, we found
-> **[GM_CLOSED + KBO_INACTIVE count]** stale records showing closed venues as active —
-> inflating our coverage numbers by **[%]**. All of this was found in [X] days at zero cost.
-> To enrich these new prospects with phone numbers and confirm the remaining uncertain venues,
-> we need [Stage 5 budget]."*
+**The stakeholder narrative the pipeline produces:**
+> *"In Belgium, we processed **[total]** on-trade records against KBO and Google Maps.
+> We identified **[stale count]** stale records (**[stale %]**) showing closed venues as active.
+> We found **[prospect count]** net-new prospects confirmed active by both KBO and GM —
+> ready for import into SellFi at zero incremental cost.
+> The remaining **[review count]** records require rep review before action."*
 
 ---
 
@@ -57,8 +48,6 @@ The pilot answers four questions without spending anything:
 Python 3.10 or higher.
 
 ### Install dependencies
-`requirements.txt` with these packages:
-
 ```
 pandas>=2.0.0
 rapidfuzz>=3.0.0
@@ -67,6 +56,7 @@ openpyxl>=3.1.0
 python-dotenv>=1.0.0
 tqdm>=4.65.0
 unidecode>=1.3.6
+pgeocode>=0.4.0
 ```
 
 Install with:
@@ -79,55 +69,66 @@ Create a `.env` file in the project root (never commit this to Git):
 ```
 GOOGLE_PLACES_API_KEY=your_key_here
 ```
+Not needed if you run `simulate_stage2_gm.py` instead of the real Stage 2b.
 
 ---
 
 ## 3. Project Structure
 
-Folder structure:
-
 ```
-antwerp_pilot/
+pilot_BE/
 │
-├── README.md                    ← this file
+├── README.md
 ├── requirements.txt
-├── .env                         ← API keys (you create this, not committed)
-├── .gitignore                   ← ignore .env and data/raw/
+├── .env                              ← API keys (you create this, not committed)
+├── .gitignore
 │
 ├── data/
-│   ├── raw/                     ← input files (you place these here manually)
-│   │   ├── sellfi_full/         ← drop your SellFi export here (.xlsx or .csv, any filename)
-│   │   │   └── sellfi_export.csv    ← pipeline output written by prepare_sellfi.py (do not edit)
-│   │   └── constrain_blacklist.csv   ← Immo/competitor-tied contract constrain address blacklist (optional)
+│   ├── raw/
+│   │   ├── sellfi_full/
+│   │   │   ├── <your-upload-file>   ← drop your SellFi export here (.xlsx, .csv, or .zip)
+│   │   │   └── sellfi_export.csv    ← written by prepare_sellfi.py (do not edit)
+│   │   ├── prospect_full/
+│   │   │   └── Prospection Leads Hitlist (4).xlsx
+│   │   ├── kbo_full/                ← extracted KboOpenData full ZIP
+│   │   │   ├── enterprise.csv
+│   │   │   ├── establishment.csv
+│   │   │   ├── address.csv
+│   │   │   ├── activity.csv
+│   │   │   ├── denomination.csv
+│   │   │   └── ...
+│   │   └── kbo_belgium.csv          ← written by prepare_kbo.py
 │   │
-│   └── processed/               ← intermediate files written by pipeline
+│   └── processed/
 │       ├── stage0_special_cases.csv
-│       ├── stage2_kbo_matched.csv
-│       ├── stage4_osm_checked.csv
-│       └── stage5_gm_validated.csv
+│       ├── stage1_kbo_matched.csv
+│       ├── stage1_kbo_prospects.csv
+│       ├── gm_places_cache.json     ← Places API cache (shared by 2a and 2b)
+│       ├── gm_places_raw_matched.csv
+│       ├── gm_places_raw_prospects.csv
+│       ├── stage2c_gm_matched.csv
+│       └── stage2c_gm_prospects.csv
 │
-├── output/                      ← final four output lists
+├── output/
 │   ├── 1_archive_queue.csv
 │   ├── 2_sellfi_import_batch.csv
 │   ├── 3_rep_review_list.csv
-│   ├── 4_manual_check_queue.csv
-│   └── pipeline_summary.txt     ← counts + coverage metrics
+│   └── pipeline_summary.txt
 │
-├── scripts/
-│   ├── stage0_special_cases_handling.py
-│   ├── stage2_kbo_match.py
-│   ├── stage4_osm_check.py
-│   ├── stage5a_gm_validate.py
-│   ├── stage5b_phone_enrichment.py  ← optional for pilot
-│   ├── stage6_output.py
-│   ├── utils/
-│   │   ├── normalise.py         ← address normalisation functions
-│   │   ├── fuzzy_match.py       ← matching logic
-│   │   └── osm_query.py         ← Overpass API calls
-│   └── run_pipeline.py          ← master script that runs all stages in order
-│
-└── notebooks/
-    └── pilot_analysis.ipynb     ← optional: exploratory analysis + charts
+└── scripts/
+    ├── prepare_sellfi.py            ← run once per new SellFi export
+    ├── prepare_kbo.py               ← run once per new KBO extract
+    ├── special_case_handling.py     ← Stage 0
+    ├── stage1_kbo_match.py          ← Stage 1
+    ├── stage2a_prepare_gm.py        ← Stage 2a (enrich from existing gm_status column)
+    ├── stage2b_gm_fetch.py          ← Stage 2b (Places API fetch for both datasets)
+    ├── stage2c_gm_match.py          ← Stage 2c (address-match Places results)
+    ├── stage3_output.py             ← Stage 3 (route to output lists)
+    ├── simulate_stage2_gm.py        ← simulate Stages 2b+2c without API key
+    └── utils/
+        ├── normalise.py             ← address/name normalisation functions
+        ├── fuzzy_match.py           ← KBO matching logic
+        └── osm_query.py             ← OSM postcode enrichment (used by data prep)
 ```
 
 ---
@@ -136,17 +137,12 @@ antwerp_pilot/
 
 ### 4.1 SellFi Export — `data/raw/sellfi_full/<any-filename>`
 
-Request this from the technical team and drop the file into `data/raw/sellfi_full/`.
-**The filename does not matter.** `prepare_sellfi.py` scans the folder and picks up
-whatever single `.xlsx`, `.csv`, or `.zip` file is present (excluding `sellfi_export.csv`,
-which is the pipeline's own output). For `.zip` files the archive must contain exactly
-one `.xlsx` or `.csv` inside. If you receive a new export, replace the old file and
-re-run `prepare_sellfi.py` — no path changes needed anywhere.
+Drop your SellFi export into `data/raw/sellfi_full/`. The filename does not matter.
+`prepare_sellfi.py` scans the folder and picks up whatever single `.xlsx`, `.csv`, or `.zip` file is present (excluding `sellfi_export.csv`, which is the pipeline's own output). For `.zip` files the archive must contain exactly one `.xlsx` or `.csv` inside.
 
-> **Rule:** only one upload file should be in `sellfi_full/` at a time.
-> If two qualifying files are found the script errors and lists the candidates.
+> **Rule:** only one upload file should be in `sellfi_full/` at a time. If two qualifying files are found the script errors and lists the candidates.
 
-**Confirmed column names (current export `POC_BE_SellFI.csv`):**
+**Confirmed column names (current export):**
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -158,38 +154,30 @@ re-run `prepare_sellfi.py` — no path changes needed anywhere.
 | `House Number` | string | Already split — may include bus/box suffix |
 | `Cluster` | string | e.g. "G4", "P2", "R1" |
 | `Account Type` | string | "Customers", "Prospect", "Prospects" |
-| `Vol_Last_6M` | string | Blank in current export — populated later
 | `Status` | string | "Open", "Temporarily closed", "Stop activity", "In creation" |
-| `Contract Type` | string | Blank in current export — populated from hitlist for Competitor Owned |
-| `Google Map Operational Status` | string | Blank in current export. Aliased → `GoogleMap Status` by `prepare_sellfi.py` |
-| `Geolocation (Latitude)` | float | ~50% populated in current export |
-| `Geolocation (Longitude)` | float | ~50% populated in current export |
-| `Mobile Phone` | string | ~31.5% populated in current export |
+| `Contract Type` | string | Blank or "Competitor Owned" / Immo variant |
+| `Google Map Operational Status` | string | Blank in current export. Aliased → `GoogleMap Status` |
+| `Geolocation (Latitude)` | float | ~50% populated |
+| `Geolocation (Longitude)` | float | ~50% populated |
+| `Mobile Phone` | string | ~31.5% populated |
 
 > **Column aliases:** `prepare_sellfi.py` normalises known header variants before processing.
 > `Google Map Operational Status` and `Google Maps Status` are both mapped to `GoogleMap Status`.
 > Add new variants to `COLUMN_ALIASES` in `prepare_sellfi.py` when future exports change headers.
 
-### 4.2 SellFi Preparation & Hitlist Join — `scripts/prepare_sellfi.py`
+### 4.2 SellFi Preparation — `scripts/prepare_sellfi.py`
 
-`prepare_sellfi.py` loads the SellFi upload file, applies three deduplication passes,
-joins the Prospection Leads Hitlist, and writes `sellfi_export.csv` ready for Stage 0.
+Loads the SellFi upload file, applies three deduplication passes, joins the Prospection Leads Hitlist, and writes `sellfi_export.csv` ready for Stage 0.
 
 #### Deduplication — three passes applied to the SellFi upload only
 
-**Pass 1 — Exact-row clones**
-`drop_duplicates()` removes rows where every column is identical.
-Catches copy-paste accidents in the source export.
+**Pass 1 — Exact-row clones:** `drop_duplicates()` removes rows where every column is identical.
 
-**Pass 2 — Null / empty SAP ID quarantine**
-Rows with no SAP ID cannot be matched, tracked, or deduplicated.
-They are written to `data/processed/null_id_quarantine.csv` and removed from the main flow.
-A warning is logged with the count. Review these rows manually — some are real venues
-that were never assigned an ID (common in Prospect rows appended from the hitlist).
+**Pass 2 — Null / empty SAP ID quarantine:**
+Rows with no SAP ID are written to `data/processed/null_id_quarantine.csv` and removed from the main flow.
 
-**Pass 3 — Duplicate SAP IDs (same venue, conflicting status)**
-If the same SAP ID appears more than once, the pipeline keeps the single most-active
-row per ID using this priority order:
+**Pass 3 — Duplicate SAP IDs (same venue, conflicting status):**
+Keeps the single most-active row per ID using this priority order:
 
 | Priority | Status value |
 |----------|-------------|
@@ -199,891 +187,474 @@ row per ID using this priority order:
 | 3 | Stop activity / Stop Activity |
 | 4 (drop) | Closed |
 
-Ties within the same priority level keep the first occurrence in the file.
-Dropped rows are not written anywhere — the count is logged to console.
-
-> **Why not flag them for review instead of dropping?**
-> A SAP ID is a unique venue key. Two rows with the same key represent the same physical
-> venue at different points in time. Passing both downstream would double-count the venue
-> in all metrics. Keeping the most-active status is the correct merge rule.
-
 #### Hitlist join — two operations
 
-**Operation A — Enrich matched rows**
+**Operation A — Enrich matched rows:**
 For every hitlist row whose `POC Number` matches a SellFi `SAP ID`:
 - If `Prospection Lead Type = "Competitor Owned"` → set `Contract Type = "Competitor Owned"`
-- All other Lead Type values (`"With ABI history"`, `"With no ABI history"`) → `Contract Type` left blank
-- `Account Type` is overridden to `"Prospects"` on **all** matched rows regardless of Lead Type
+- `Account Type` is overridden to `"Prospects"` on all matched rows
 
-**Operation B — Append hitlist-only rows**
+**Operation B — Append hitlist-only rows:**
 Hitlist rows whose `POC Number` does not appear in the SellFi upload are appended as new rows.
-Column mapping applied:
 
-| Hitlist column | Output column | Notes |
-|---|---|---|
-| `POC Number` | `SAP ID` | |
-| `POC Name` | `Account Name` | |
-| `Zip Code` | `ZIP/Postal Code` | |
-| `City` | `City (Hitlist)` | |
-| `POC Address` | `Street Name` + `House Number` | split by trailing-digit regex |
-| `POC Status (SellFi)` | `Status` | left blank if source is blank — no default applied |
-| `Prospection Lead Type` | `Contract Type` | `"Competitor Owned"` only; all others → blank |
-| *(all others)* | blank | Lat, Lng, Phone, GoogleMap Status set to empty string |
+| Hitlist column | Output column |
+|---|---|
+| `POC Number` | `SAP ID` |
+| `POC Name` | `Account Name` |
+| `Zip Code` | `ZIP/Postal Code` |
+| `City` | `City (Hitlist)` |
+| `POC Address` | `Street Name` + `House Number` (split by trailing-digit regex) |
+| `POC Status (SellFi)` | `Status` |
+| `Prospection Lead Type` | `Contract Type` (`"Competitor Owned"` only; all others → blank) |
 
 `Account Type` is hardcoded to `"Prospects"` for all appended rows.
 
-> **Blank Status rule:** if `POC Status (SellFi)` is empty in the hitlist, `Status` is left
-> blank in the output. No default value is applied. This preserves the original data
-> quality signal rather than masking missing information with a fabricated status.
-
-**After the hitlist join, address + name duplicates are flagged in Stage 0** (not here):
-Different SAP IDs can legitimately share a building address. These are flagged
-`possible_duplicate = True` rather than dropped, so a rep can verify on first contact.
-
 ---
 
-### 4.3 KBO Extract — `data/raw/kbo_full/kbo_belgium.csv`
+### 4.3 KBO Extract — `data/raw/kbo_belgium.csv`
 
 **Source: KBO Open Data full export (local file)**
-Downloaded from KBO Open Data portal as `KboOpenData_*_Full.zip`.
-Already extracted to `data/raw/kbo_full/`. No API calls needed — `scripts/prepare_kbo.py` reads directly from the local files.
+Download from the KBO Open Data portal as `KboOpenData_*_Full.zip`, extract to `data/raw/kbo_full/`, and run `scripts/prepare_kbo.py`. No API calls needed.
 
-#### NACE codes included
+#### What `prepare_kbo.py` does
 
-The pipeline uses the full KBO universe (1,239,194 establishments, all NACE codes). The following codes are relevant for the beer On-Trade channel:
+Joins four KBO source files at the **establishment (BAET) level** — physical venue locations:
 
-**Tier 1 — Core On-Trade (primary targets):**
+- `address.csv` (BAET addresses) → physical location + `DateStrikingOff`
+- `activity.csv` → NACE codes (all codes, best sub-code per establishment)
+- `establishment.csv` → links establishment to enterprise
+- `enterprise.csv` → status (Active/Stopped) + start date
+- `denomination.csv` → commercial venue names (NL preferred, FR fallback)
 
-| NACE | Description | Belgium count |
-|------|-------------|-------------:|
-| `5611` | Café-restaurants, tavernen (sub-codes) | 60,982 |
-| `5621` | Event / banquet / wedding catering | 27,053 |
-| `5630` | Cafés, bars, drinkgelegenheden | 13,121 |
-| `5622` | Contract catering (stadiums, offices, airlines) | 1,939 |
-| `5612` | Food trucks / mobile food service | 1,024 |
-| `5610` | Restaurants, full service | 48 |
-| `5629` | Other food service (canteens, student restaurants) | 6 |
-| **Tier 1 total** | | **104,173** |
+**Deduplication:** normalised address only — one row per physical location. When multiple establishments share an address, the one with the highest NACE tier (Tier 1 > Tier 2) is kept. `co_located_count` records how many were collapsed.
 
-**Tier 2 — Situational beer-serving venues:**
+**NACE universe used for matching:**
 
-| NACE | Description | Belgium count |
-|------|-------------|-------------:|
-| `9329` | Recreation: snooker halls, domains, gaming arcades | 28,748 |
-| `9319` | Sport clubs: football, tennis, athletics, federations | 18,734 |
-| `9311` | Sports facility operators (stadiums, arenas, pools) | 5,395 |
-| `9312` | Sport clubs: cycling, water, combat, equestrian | 5,029 |
-| `9200` | Gaming halls, casinos, lottery (captive audience) | 3,951 |
-| `5510` | Hotels & similar accommodation (hotel bars) | 2,275 |
-| **Tier 2 total** | | **64,132** |
+| Tier | NACE codes |
+|------|-----------|
+| Tier 1 — Core On-Trade | 5630, 5610, 5611, 5612, 5629, 5621, 5622 |
+| Tier 2 — Situational | 5510, 9311, 9312, 9319, 9329, 9200 |
+| Tier 3 — German community (47xx postcodes only) | 9499, 9001, 9003, 8559 |
 
-**Pipeline universe (Tier 1 + 2): 168,305 establishments** used for matching and baseline metrics.
+> **Note:** `prepare_kbo.py` loads the full KBO universe (all NACE). Only Tier 1-2 records are used as the matching target in Stage 1. Records at a different NACE that share an address with a SellFi venue are classified `KBO_ACTIVE_WRONGNACE` during the sub-check.
 
-**Excluded (off-trade or not beer-relevant):**
-- `4725` — Retail dranken / slijterijen (off-trade channel)
-- `4724` — Bakeries
-- `5530/5520/5540/5552/5590` — Camping, B&B, holiday homes (marginal volume, out of pilot scope)
-- `9313` — Fitness centres (low beer relevance)
-- `9321` — Theme parks (only 40 entities, niche)
-
-**Total records in `kbo_belgium.csv`: 1,239,194** (all NACE — full universe)
-
-
-#### Important: KBO export contains active enterprises only
-
-> **Dataset limitation discovered during pilot setup:** The KBO Open Data full export
-> contains **only active enterprises** — stopped/cancelled entities are not included.
-> The original README assumed both Active and Stopped records would be available.
->
-> **Impact on Stage 2b (closure sub-check):**
-> The `StopDate` / `Stopped` status field is not available in this export.
-> Instead, address-level closure is indicated by the `DateStrikingOff` field in
-> `address.csv`. The pipeline uses
-> `address_struck_off_date` in `kbo_belgium.csv` as the KBO-side closure signal
-> for Stage 2b. A non-empty `address_struck_off_date` should be treated as
-> equivalent to `KBO_INACTIVE` for routing purposes.
-
-**Columns in `kbo_belgium.csv`:**
+**Key columns in `kbo_belgium.csv`:**
 
 | Column | Notes |
 |--------|-------|
-| `enterprise_number` | KBO enterprise number (e.g. "0123.456.789") |
-| `status` | Always "Active" in this export |
-| `start_date` | Registration date |
-| `address_struck_off_date` | Date address was struck off (blank = address still active). Use as closure signal in Stage 2b. |
-| `street_name` | Street name (NL preferred, FR fallback) |
-| `house_number` | House number, including bus/box suffix |
-| `postcode` | 4-digit postcode |
-| `city` | City name (NL preferred, FR fallback) |
-| `nace_code` | Primary NACE activity code (most specific sub-code available) |
-| `address_normalised` | Normalised matching key for Stage 2 fuzzy matching |
+| `establishment_number` | KBO establishment number (physical venue) |
+| `enterprise_number` | Parent enterprise number |
+| `status` | "Active" or "Stopped" |
+| `address_struck_off_date` | Non-empty = address deregistered. Used as closure signal alongside `status`. |
+| `venue_name` | Commercial name (NL preferred) |
+| `street_name` | NL preferred, FR fallback |
+| `house_number` | Including bus/box suffix |
+| `postcode` | 4-digit, zero-padded |
+| `city` | NL preferred, FR fallback |
+| `nace_code` | Most specific sub-code (e.g. "5611") |
+| `nace_tier` | 1, 2, 3, or 99 (other) |
+| `address_normalised` | Normalised matching key |
+| `street_name_nl_norm` | Normalised NL street name (component matching) |
+| `street_name_fr_norm` | Normalised FR street name (component matching) |
+| `house_number_base` | Numeric portion only (e.g. "12A" → 12) |
 
-> **Note:** `enterprise.csv`, `address.csv`, and `activity.csv` are joined on
-> `EnterpriseNumber` by `scripts/prepare_kbo.py`. Re-run this script if the
-> KBO source files are updated.
+> **Dataset limitation:** The KBO Open Data export contains **only active enterprises** — stopped/cancelled entities are not included. A non-empty `address_struck_off_date` is used as the closure signal for addresses that have been deregistered within an otherwise active enterprise.
 
 ---
 
 ## 5. Pipeline Stages — Exact Logic
 
+### Preparation Scripts (run once per new data)
+
+| Script | Input | Output |
+|--------|-------|--------|
+| `prepare_sellfi.py` | SellFi upload file in `data/raw/sellfi_full/` | `sellfi_export.csv` |
+| `prepare_kbo.py` | KBO source CSVs in `data/raw/kbo_full/` | `kbo_belgium.csv` |
+
+---
+
 ### Stage 0 — Load, Normalise + Special Cases
-**File:** `scripts/stage0_special_cases_handling.py`
-**Input:** `data/raw/sellfi_export.csv` (produced by `prepare_sellfi.py`)
+**File:** `scripts/special_case_handling.py`
+**Input:** `data/raw/sellfi_full/sellfi_export.csv`
 **Output:** `data/processed/stage0_special_cases.csv`
 **Cost:** Free
 
 **What it does:**
-1. Load the SellFi CSV (already deduplicated by `prepare_sellfi.py` — see Section 4.3)
-2. Rename columns to snake_case standard schema:
-   - `SAP ID` → `poc_id`
-   - `Account Name` → `venue_name`
-   - `Country` → `country`
-   - `ZIP/Postal Code` → `postcode`
-   - `Street Name` → `street_name`
-   - `House Number` → `house_number`
-   - `City (Hitlist)` → `city`
-   - `Cluster` → `cluster`
-   - `Account Type` → `account_type`
-   - `Status` → `sellfi_status`
-   - `Contract Type` → `contract_type`
-   - `GoogleMap Status` → `gm_status`
-   - `Geolocation (Latitude)` → `lat`
-   - `Geolocation (Longitude)` → `lng`
-   - `Mobile Phone` / `Mobile Phone (Account Info)` / `Mobile Phone (Contact Info)` → `phone` (consolidated)
-3. Add computed columns:
-   - `market`: `"BE"` if country == "BELGIUM", `"NL"` if country == "NETHERLANDS", else `"OTHER"`
-   - `pipeline_tag`: empty string `""` — filled progressively
-   - `review_flag`: `False`
-   - `confidence_score`: `None`
-4. Normalise `sellfi_status` to pipeline categories:
+1. Load the SellFi CSV (already deduplicated by `prepare_sellfi.py`)
+2. Rename columns to snake_case standard schema
+3. Consolidate phone columns (`Mobile Phone`, `Mobile Phone (Account Info)`, `Mobile Phone (Contact Info)`) → `phone`
+4. Add computed columns: `market` (BE/NL/OTHER), `pipeline_tag` (empty), `review_flag` (False), `confidence_score` (None)
+5. Normalise `sellfi_status`:
    ```
-   "Open"               → ACTIVE_CUSTOMER
-   "In creation"        → ACTIVE_CUSTOMER
+   "Open"               → ACTIVE
+   "In creation"        → ACTIVE
    "Closed"             → INACTIVE
    "Temp Closed"        → TEMP_CLOSED
    "Temporarily closed" → TEMP_CLOSED
    "Stop Activity"      → INACTIVE
    "Stop activity"      → INACTIVE
    ```
-   Any unmapped status → `UNKNOWN` and log to console
-5. Apply address normalisation (see Section 6) to create `address_normalised` column:
-   - Combine `street_name` + `house_number` + `postcode` into one normalised string
-   - This becomes the matching key for Stage 2
-6. Flag address + name duplicates:
-   - Compute a key: `address_normalised + "|" + venue_name (lowercased)`
-   - If more than one record shares this key, set `possible_duplicate = True` on all of them
-   - These are **not auto-removed** — multiple real venues can share a building address
-   - Records with `possible_duplicate = True` are routed to the rep review list in Stage 6
-   - Log the count of flagged records to console
-7. Special-case tagging (first-tag-wins — applied in order):
+   Unmapped → `UNKNOWN`
+6. Filter to Belgian market only (`market == "BE"`)
+7. Apply address normalisation to create `address_normalised`, `street_normalised`, and `house_number_base` columns
+8. Apply special-case tagging (first-tag-wins, applied in order):
 
    **Extraterritorial:**
+   | Condition | Tag |
+   |-----------|-----|
+   | `poc_id` in hardcoded whitelist | `EXTRATERRITORIAL_ACTIVE` |
 
-   | Condition | Tag | Action |
-   |-----------|-----|--------|
-   | `poc_id` in hardcoded whitelist | `EXTRATERRITORIAL_ACTIVE` | Exempt from KBO check. Never appears in KBO — sovereign land (NATO/EU). Routed to Confirmed Active in Stage 6. |
+   These are venues on NATO/EU sovereign land (NATO HQ Brussels postcode 1110, SHAPE Mons 7010, EU institutions 1044–1048). They will never appear in KBO. Maintained in `EXTRATERRITORIAL_POC_IDS` in the script.
 
-   Whitelist covers ~25 venues: NATO HQ Brussels (postcode 1110), SHAPE Mons (7010), EU institutions (1044–1048). List is stable; maintain manually in `EXTRATERRITORIAL_POC_IDS` in the script.
+   **Contract type screen** (applied only to untagged records):
+   | Condition | Tag |
+   |-----------|-----|
+   | `contract_type` starts with "immo" OR equals "Competitor Owned" | `CONTRACT_CONSTRAIN` |
+   | `contract_type` is blank / NaN / empty | `UNKNOWN` — `review_flag = True` |
+   | Any other non-blank value | `OTHERS` |
 
-   **Contract type (IMMO) screen** — applied only to records not already tagged above:
-
-   | Condition | Tag | Action |
-   |-----------|-----|--------|
-   | `contract_type` contains `"immo"` (case-insensitive) | `IMMO_EXCLUDE` | Held back from all downstream stages. |
-   | `contract_type` is blank / NaN / empty string | `IMMO_UNKNOWN` | `review_flag = True`. Proceeds to Stage 2. |
-   | Any other non-blank value | `NOT_IMMO` | Proceeds to Stage 2. |
-
-   > **Note:** For net-new venues found in KBO (not yet in SellFi), `contract_type` will always be blank — `IMMO_UNKNOWN` is correct; the rep confirms on first visit.
-
-8. Log counts: total records, records per market, records per sellfi_status, special-case tag counts, missing coordinates count
+9. Flag address + name duplicates: `possible_duplicate = True` on all records sharing the same `address_normalised + venue_name`. Not auto-removed — routed to rep review.
 
 ---
 
-### Stage 2 — KBO Address Matching
-**File:** `scripts/stage2_kbo_match.py`
+### Stage 1 — KBO Address Matching
+**File:** `scripts/stage1_kbo_match.py`
 **Input:**
-- `data/processed/stage0_special_cases.csv` (SellFi records to match)
-- `data/raw/kbo_antwerp.csv` (KBO reference dataset)
-**Output:** `data/processed/stage2_kbo_matched.csv`
+- `data/processed/stage0_special_cases.csv`
+- `data/raw/kbo_belgium.csv`
+**Output:**
+- `data/processed/stage1_kbo_matched.csv` — all SellFi records with KBO columns added
+- `data/processed/stage1_kbo_prospects.csv` — KBO Tier 1-2 active establishments NOT matched to any SellFi record
 **Cost:** Free
 
 **What it does:**
-Match SellFi records against KBO using fuzzy address matching.
-Only process records that are NOT tagged `IMMO_EXCLUDE` or `EXTRATERRITORIAL_ACTIVE`.
+Match SellFi records against KBO using postcode-blocked component matching.
+Skips records already tagged `IMMO_EXCLUDE` or `EXTRATERRITORIAL_ACTIVE`.
 
-**Matching algorithm** (see Section 6 for full detail):
-1. Normalise KBO addresses using same rules as SellFi (see Section 6)
+**Matching algorithm (component method):**
+1. Build a postcode index over both the Tier 1-2 KBO subset (matching target) and the full KBO universe (sub-check)
 2. For each SellFi record, find all KBO records with the **same postcode**
-   (postcode-blocking — only compare within the same postal area)
-3. Run `rapidfuzz.fuzz.token_sort_ratio` between the SellFi `address_normalised`
-   and each KBO `address_normalised` in the same postcode block
-4. Take the highest-scoring KBO match
-
-**Threshold rules:**
-
-| Score | Tag | Action |
-|-------|-----|--------|
-| ≥ 85% | `KBO_ACTIVE` (if KBO status = Active) | Auto-match. Store `kbo_enterprise_number` and `kbo_nace_code`. Proceed to Stage 4. |
-| ≥ 85% | `KBO_INACTIVE` (if KBO status = Stopped) | Tag `KBO_INACTIVE`. Confirmed closed. Stop here. |
-| 70–84% | `KBO_REVIEW` | Add to manual review queue. Store best match details and score. |
-| < 70% | `KBO_NOT_FOUND` | Run sub-check (Step 3b below) |
-
-**Step 3b — Sub-check for KBO_NOT_FOUND:**
-Search KBO for any record at the same address regardless of NACE code or status:
-- Found inactive record → tag `KBO_INACTIVE` (venue closed or restructured)
-- Found active record with different NACE → tag `KBO_WRONG_NACE` (no longer a bar)
-- Found nothing → tag `KBO_MISSING` → proceed to Stage 4
-
-> **Key rule:** `KBO_INACTIVE` records stop here. These are your confirmed-closed venues. Archive without any GM API call.
-
-**Additional columns to add:**
-- `kbo_enterprise_number`: matched KBO enterprise number (blank if no match)
-- `kbo_nace_code`: NACE code from KBO match
-- `kbo_match_score`: fuzzy match score (0–100)
-- `kbo_match_status`: "Active" / "Stopped" / "Not found"
-
-Log counts per tag. Log records per postcode. Flag any postcodes with zero KBO records (data gap).
-
----
-
-### Stage 4 — OSM Cross-Check
-**File:** `scripts/stage4_osm_check.py`
-**Input:** `data/processed/stage2_kbo_matched.csv`
-**Output:** `data/processed/stage4_osm_checked.csv`
-**Cost:** Free
-
-**OSM data source:**
-`data/processed/osm_belgium_cache.json` — pre-downloaded bulk export of all Belgian
-bar, pub, café, restaurant, nightclub and biergarten nodes via `scripts/download_osm_cache.py`.
-No API calls at runtime — all lookups are against the local file.
-
-**What it does:**
-For each record not already resolved (`IMMO_EXCLUDE`, `GM_CLOSED`, `KBO_INACTIVE`,
-`KBO_WRONG_NACE` are skipped), run a three-method waterfall that mirrors the KBO
-matching pipeline in Stage 2. A record is `OSM_FOUND` as soon as any method matches.
-
-**Three-method waterfall (KBO-aligned):**
-
-| Method | Technique | Threshold | Needs coords? |
-|--------|-----------|-----------|---------------|
-| 1 — Address fuzzy | `token_sort_ratio` on `normalise_address()` output, postcode-blocked | ≥ 85 high / 70–84 medium | No |
-| 2 — Name fuzzy | `token_sort_ratio` on `normalise_name()` output, postcode-blocked | ≥ 85 | No |
-| 3 — Proximity | Haversine ≤ 50m, spatial-grid-blocked | within 50m | Yes |
-
-**Postcode enrichment (`osm_query.derive_postcodes`):**
-Only 28.6% of OSM nodes carry an `addr:postcode` tag. At load time, nodes missing
-this tag are assigned the postcode of the nearest Belgian centroid using the `pgeocode`
-offline dataset (2,781 entries, no internet needed). This lifts postcode index
-coverage from 28.6% → 100%, making Methods 1 and 2 available for all nodes on
-all SellFi records regardless of whether the SellFi record has coordinates.
-
-**`normalise_name()` (Method 2):**
-Both the SellFi venue name and the OSM `name` tag are passed through `normalise_name()`
-before comparison: `unidecode` (accents removed) + lowercase + strip non-alphanumeric
-+ collapse spaces. This matches the treatment `normalise_address()` gives to Method 1.
-Examples: `"L'Amnézia"` → `"l amnezia"`, `"Brasserie & Co."` → `"brasserie co"`.
+3. Run `rapidfuzz.fuzz.token_sort_ratio` between the SellFi `street_normalised` and each KBO `street_name_nl_norm` / `street_name_fr_norm` (whichever scores higher)
+4. Auto-match requires: street score ≥ 85 **AND** house number exact match
+5. No review queue — anything below auto-match threshold is immediately `KBO_NOT_FOUND`
 
 **Tag assignment:**
+| Condition | Tag |
+|-----------|-----|
+| Street ≥ 85 + exact house number + KBO status Active + on-trade NACE | `KBO_ACTIVE` |
+| Street ≥ 85 + exact house number + KBO status Stopped or address struck off | `KBO_INACTIVE` |
+| Street ≥ 85 + exact house number + wrong NACE | `KBO_ACTIVE_WRONGNACE` |
+| Below threshold | `KBO_NOT_FOUND` → run sub-check |
 
-| KBO tag | OSM result | Final tag |
-|---------|-----------|-----------|
-| `KBO_ACTIVE` | `OSM_FOUND` | `CONFIRMED_ACTIVE` |
-| `KBO_ACTIVE` | `OSM_MISSING` | `KBO_ONLY` |
-| `KBO_MISSING` | `OSM_FOUND` | `KBO_MISSING_OSM_FOUND` — high-confidence new prospect |
-| `KBO_MISSING` | `OSM_MISSING` | `KBO_MISSING_OSM_MISSING` — manual spot-check needed |
+**Sub-check for `KBO_NOT_FOUND`:**
+Search the full KBO universe (all NACE) in the same postcode using full address fuzzy match (≥ 85):
+- Found stopped/struck-off record → `KBO_INACTIVE`
+- Found active record with non-target NACE → `KBO_ACTIVE_WRONGNACE`
+- Found nothing → `KBO_NOTFOUND` (stays as is)
 
-> **Pilot rule:** `KBO_MISSING_OSM_FOUND` venues go directly into the SellFi import batch.
-> `KBO_MISSING_OSM_MISSING` venues go to the manual check queue.
-> Target: spot-check the top 20–30 by Google search to confirm open + beer-relevant.
+**Combined SellFi + KBO tag:**
+After matching, a `sellfi_kbo_combined_tag` column is computed:
+```
+SELLFI_<sellfi_status>_<kbo_pipeline_tag>
+e.g. SELLFI_ACTIVE_KBO_ACTIVE, SELLFI_INACTIVE_KBO_NOTFOUND
+```
 
----
-
-### Stage 5 — Google Maps API Calls — ⛔ NOT IN PILOT
-
-**Stages 5a and 5b are explicitly excluded from the Antwerp pilot.**
-
-They are deferred to after budget approval. The pilot results are the justification
-for this budget — you cannot spend it before you have the evidence.
-
-| Stage | What it does | Cost | Status |
-|-------|-------------|------|--------|
-| 5a | GM validation for net-new venues (business_status only) | ~$5–7 per 1,000 calls | **Deferred** |
-| 5b | Phone + opening hours enrichment for confirmed active venues | ~$17 per 1,000 calls | **Deferred** |
-
-**Why not in the pilot:**
-- Stages 0–4 already prove the whitespace gap using entirely free sources
-- `KBO_MISSING_OSM_FOUND` records are sufficient evidence without GM confirmation
-- The pilot's job is to produce the number that justifies Stage 5 spend
-- Running Stage 5 before budget approval inverts the logic
-
-**When Stage 5 gets built:**
-After the pilot is presented to stakeholders and Stage 5 budget is approved,
-add `stage5a_gm_validate.py` and `stage5b_phone_enrichment.py` to the project.
-The pipeline is designed so these stages slot in cleanly after Stage 4 —
-the tag structure is already set up to route the right records to them.
-
-**Estimated pilot API cost: ~€0**
-
-
+**File 2 — KBO prospects (`stage1_kbo_prospects.csv`):**
+All Tier 1-2 active KBO establishments (active enterprise status AND no struck-off address) that were **not** matched to any SellFi record. Tagged `SELLFI_NOTFOUND_KBO_ACTIVE`. These are net-new venue candidates.
 
 ---
 
-### Stage 6 — Whitespace Discovery + Final Output
-**File:** `scripts/stage6_output.py`
-**Input:** `data/processed/stage5_gm_validated.csv`
-**Output:** Four CSV files in `output/` + `pipeline_summary.txt`
+### Stage 2a — Prepare GM Status
+**File:** `scripts/stage2a_prepare_gm.py`
+**Input:** `data/processed/stage1_kbo_matched.csv`
+**Output:** `data/processed/stage2a_gm_prepared.csv`
+**Cache:** `data/processed/gm_places_cache.json`
+**Cost:** Free for records with existing `gm_status`; ~$0.017 per API call for blank records
+
+**What it does:**
+For matched SellFi records, enrich `sellfi_kbo_combined_tag` with a Google Maps status suffix:
+- Records with an existing value in `gm_status` (from the SellFi export) → map directly, no API call
+- Records with blank `gm_status` → call Google Places Text Search API (two-query waterfall)
+
+**GM suffix appended to combined tag:**
+| GM result | Suffix |
+|-----------|--------|
+| `OPERATIONAL` | `_GM_ACTIVE` |
+| `CLOSED_PERMANENTLY` | `_GM_INACTIVE` |
+| `CLOSED_TEMPORARILY` | `_GM_TEMPCLOSED` |
+| Not found / unknown | `_GM_NOTFOUND` |
+
+API results are cached in `gm_places_cache.json` by `poc_id`. Re-running is safe — cached records cost nothing.
+
+`EXTRATERRITORIAL_ACTIVE` records are skipped and passed through unchanged.
+
+---
+
+### Stage 2b — Google Places Fetch
+**File:** `scripts/stage2b_gm_fetch.py`
+**Inputs:**
+- `data/processed/stage1_kbo_matched.csv`
+- `data/processed/stage1_kbo_prospects.csv`
+**Outputs:**
+- `data/processed/gm_places_raw_matched.csv`
+- `data/processed/gm_places_raw_prospects.csv`
+**Cache:** `data/processed/gm_places_cache.json` (shared with Stage 2a)
+**Cost:** ~$0.017 per uncached call. Matched records already cached by Stage 2a cost nothing extra.
+
+**What it does:**
+Fetches raw Google Places results for both input datasets and saves all raw fields (place_id, business_status, display_name, formatted_address, lat, lng, postcode). If Stage 2a ran first, matched records are already in the cache — only the KBO prospects dataset triggers new API calls.
+
+**Two-query waterfall per record:**
+1. Precise: `{venue_name} {street} {house_number}, {postcode} {city} Belgium`
+2. Fallback (if query 1 returns nothing): `{venue_name} {postcode} Belgium`
+
+Results are saved flat (one row per source record) regardless of whether a Places result was found.
+
+> **Simulate without API key:** Run `scripts/simulate_stage2_gm.py` instead of Stages 2b and 2c.
+> It generates synthetic Places results from the source records' own address data and writes
+> to the same output paths, so Stage 3 is unaffected. Business statuses are assigned using
+> tag-informed probabilities (e.g. KBO_ACTIVE → 78% OPERATIONAL). Use this for testing
+> the pipeline end-to-end before spending API credits.
+
+---
+
+### Stage 2c — Google Places Match
+**File:** `scripts/stage2c_gm_match.py`
+**Inputs:**
+- `data/processed/stage1_kbo_matched.csv`
+- `data/processed/stage1_kbo_prospects.csv`
+- `data/processed/gm_places_raw_matched.csv`
+- `data/processed/gm_places_raw_prospects.csv`
+**Outputs:**
+- `data/processed/stage2c_gm_matched.csv`
+- `data/processed/stage2c_gm_prospects.csv`
 **Cost:** Free
 
 **What it does:**
-Route every record to one of four output lists based on `pipeline_tag`:
+Matches source records against their Google Places raw results using the same two-method waterfall as Stage 1, then appends a GM suffix to the combined tag.
 
-**Output List 1 — Archive Queue** (`output/1_archive_queue.csv`):
-Records that should be archived in SellFi (venue closed, no longer active).
-Tags included: `GM_CLOSED`, `KBO_INACTIVE`, `CONFIRMED_CLOSED`
+**Method 1 (primary) — Component: street fuzzy ≥ 85 + exact house number**
+Mirrors `best_component_match()` in `fuzzy_match.py`. Compares normalised street from the source record against the street extracted from `gm_formatted_address`.
 
-**Output List 2 — SellFi Import Batch** (`output/2_sellfi_import_batch.csv`):
-Net-new venues to be presented as new prospect candidates.
-Tags included:
-- `KBO_MISSING_OSM_FOUND` → confidence_level = "Medium-High" (KBO + OSM confirm)
-- `KBO_MISSING_OSM_MISSING` → confidence_level = "Low" (KBO only, needs manual spot-check)
+**Method 2 (fallback) — Full address token_sort_ratio ≥ 85**
+Compares source `address_normalised` against a `normalise_address()` built from the Places result.
 
-Add columns:
-- `confidence_level`: "Medium-High" (KBO+OSM) / "Low" (KBO only)
-- `immo_flag`: always `"IMMO_UNKNOWN"` for new venues
-- `suggested_cluster`: `"P1"` (default P-cluster for new prospects)
-- `spot_check_needed`: `True` for KBO_MISSING_OSM_MISSING, `False` for KBO_MISSING_OSM_FOUND
+**Output columns added:**
+`gm_place_id`, `gm_business_status`, `gm_result_tag`, `gm_match_method`, `gm_match_score`, `gm_display_name`, `gm_formatted_address`, `sellfi_kbo_gm_combined_tag`
 
-> **Note:** These are candidates for SellFi import, not final imports.
-> Stage 5 (Google Maps validation) is needed before actual import — that happens
-> after budget approval. The pilot uses this list to demonstrate the opportunity.
-
-**Output List 3 — Rep Review List** (`output/3_rep_review_list.csv`):
-Records needing human review before action. Includes:
-- `KBO_REVIEW` (70–84% fuzzy match — probable but not certain)
-- `KBO_WRONG_NACE` (different business type at address — may be restructure)
-- `TEMP_CLOSED_CONFIRMED` (temporarily closed — worth re-checking)
-- Any record with `review_flag = True`
-
-**Output List 4 — Manual Check Queue** (`output/4_manual_check_queue.csv`):
-Unresolvable records. Includes:
-- `UNRESOLVABLE` (GM couldn't find the venue)
-- `KBO_MISSING_OSM_MISSING` (not in any external source)
-- Any records where the pipeline threw an error or had missing coordinates
-
-**Coverage Metrics + Success Metrics** (`output/pipeline_summary.txt`):
-Calculate and print:
-
+The old `sellfi_kbo_combined_tag` column is replaced by `sellfi_kbo_gm_combined_tag`, which is the full three-part tag:
 ```
-=== ANTWERP PILOT — PIPELINE SUMMARY ===
-Run date: {date}
-Postcodes: 2000, 2018, 2020, 2030, 2040, 2050, 2060, 2100, 2140, 2170, 2180, 2600, 2610, 2660
-NACE codes: 5630, 5610, 5510, 9311
-
-INPUT
-  Total SellFi records (Belgium):          {n}
-  KBO records (NACE 5630+5610+5510+9311):  {n}
-    of which Active:                       {n}
-    of which Stopped:                      {n}
-
-PIPELINE RESULTS
-  IMMO_EXCLUDE:                            {n} ({pct}%)
-  GM_CLOSED (B-scenarios):                 {n} ({pct}%)
-  KBO_INACTIVE (B confirmed):              {n} ({pct}%)
-  KBO_WRONG_NACE (D scenarios):            {n} ({pct}%)
-  CONFIRMED_ACTIVE:                        {n} ({pct}%)
-  KBO_ONLY:                                {n} ({pct}%)
-  KBO_MISSING_OSM_FOUND (new, confirmed):  {n} ({pct}%)
-  KBO_MISSING_OSM_MISSING (new, check):    {n} ({pct}%)
-  Review queue (70-84% match):             {n} ({pct}%)
-  Unresolvable:                            {n} ({pct}%)
-
-── BASELINE METRICS (fill in after pilot) ──────────────────
-
-BASELINE-01 · Layer 1 — Market Visibility %
-  Formula: (SellFi On Trade − GM_CLOSED − KBO_INACTIVE) ÷ KBO active NACE 56.x × 100
-  SellFi corrected count:                  {n}
-  KBO active NACE count:                   {n}
-  Visibility %:                            {pct}%   [target: ≥ 75%]
-
-BASELINE-02 · Layer 2 — Whitespace Count
-  KBO_MISSING count (never in our system): {n}
-  (= venues completely invisible to us)
-
-BASELINE-03 · Layer 3 — Prospect Coverage %
-  Formula: P-cluster prospects (minus B) ÷ (KBO active − active customers) × 100
-  Current P-cluster prospects (Antwerp):   {n}
-  Prospect Coverage %:                     {pct}%
-
-── PROJECT SUCCESS METRICS (targets) ───────────────────────
-
-METRIC-01 · Prospect Coverage — target ≥ 75%
-  Current: {pct}%  →  Target: ≥ 75%
-  (same formula as Baseline-01, tracked monthly after new prospects loaded)
-
-METRIC-02 · Stale Closed POC Rate — target ≤ 5%
-  Formula: (GM_CLOSED + KBO_INACTIVE) ÷ Total SellFi On Trade × 100
-  Stale records found:                     {n}
-  Stale rate:                              {pct}%   [target: ≤ 5%]
-
-METRIC-03 · Prospect Data Completion Rate — target ≥ 80%
-  Required fields (8): venue name, street, postcode, city, NACE/venue type,
-                        phone, GPS coordinates, gm_business_status
-  Average completion across all prospects: {pct}%   [target: ≥ 80%]
-  (Stage 2 adds NACE. Stage 4 adds GPS confirmation. Stage 5b adds phone — post-pilot.)
-
-METRIC-04 · Pipeline Automation Rate — target ≥ 85%
-  Formula: auto-classified records ÷ total records × 100
-  Auto-classified (no manual review needed): {n}
-  Tags counted as auto: CONFIRMED_ACTIVE, KBO_ONLY, IMMO_EXCLUDE,
-                         GM_CLOSED, KBO_INACTIVE, KBO_MISSING_OSM_FOUND
-  Tags counted as manual: KBO_REVIEW (70-84%), UNRESOLVABLE, KBO_WRONG_NACE
-  Automation rate:                         {pct}%   [target: ≥ 85%]
-
-METRIC-05 · Cost Per Net New Prospect — target ≤ €0.10
-  Total API cost this run:                 €{amount}
-  (Pilot: €0 — Stages 0-4 only, no GM calls)
-  Net new prospects in discovery list:     {n}
-  Cost per new prospect:                   €{amount}   [target: ≤ €0.10]
-
-── SPOT-CHECK INSTRUCTIONS ─────────────────────────────────
-
-KBO_MISSING_OSM_FOUND records (high confidence): {n}
-  → These go directly to the discovery list. No spot-check needed for the pilot.
-
-KBO_MISSING_OSM_MISSING records (low confidence): {n}
-  → Manually spot-check the top 20-30 by searching Google for each venue name + address.
-  → Confirm: is the venue open? Is it beer-relevant (bar, pub, café, restaurant)?
-  → Record result in output/3_rep_review_list.csv column "spot_check_result"
-
-── STAKEHOLDER NARRATIVE (fill in numbers) ─────────────────
-
-"In Antwerp, KBO shows [KBO active count] active on-trade venues. Our system currently
-knows [SellFi minus B-scenarios] of them — [Visibility %] coverage. That means
-[KBO_MISSING count] venues have never been in our system. We identified
-[KBO_MISSING_OSM_FOUND count] of them with high confidence. Additionally, we found
-[GM_CLOSED + KBO_INACTIVE count] stale records showing closed venues as active —
-inflating our coverage numbers by [Stale rate %]. All of this was found in [X] days
-at zero cost. To enrich these new prospects with phone numbers and confirm the remaining
-[KBO_MISSING_OSM_MISSING count] uncertain venues, we need Stage 5 budget (~$[estimate])."
+SELLFI_<sellfi_status>_<kbo_tag>_<gm_suffix>
+e.g. SELLFI_ACTIVE_KBO_ACTIVE_GM_ACTIVE
+     SELLFI_NOTFOUND_KBO_ACTIVE_GM_NOTFOUND
 ```
+
+---
+
+### Stage 3 — Output Routing
+**File:** `scripts/stage3_output.py`
+**Input:** `data/processed/stage2c_gm_matched.csv`
+**Output:** Three CSV files in `output/` + `pipeline_summary.txt`
+**Cost:** Free
+
+Routes every record to one of three output lists based on `sellfi_kbo_gm_combined_tag`. See [Section 8](#8-output-specifications) for details.
 
 ---
 
 ## 6. Matching Technique — How It Works
 
-This is the core of the pipeline. The problem: SellFi, KBO, and OSM all describe the
-same physical venue using different naming conventions, abbreviations, and formatting.
-There is no shared ID across systems. The only reliable anchor is the physical address.
-
-### Address Normalisation Rules
+### Address Normalisation Rules (`scripts/utils/normalise.py`)
 
 Applied to addresses from ALL sources before any comparison.
-Implement in `scripts/utils/normalise.py`.
 
-```python
-# Rules to implement (in order):
-# 1. Lowercase everything
-# 2. Remove accents: unidecode() converts é→e, ü→u, etc.
-# 3. Expand abbreviations:
-#    str/str. → straat
-#    av/av./ave → avenue
-#    bd/bd. → boulevard
-#    laan → laan (no change)
-#    pl/pl. → plein
-#    gr/gr. → grote  (e.g. "Gr. Markt" → "grote markt")
-#    sq/sq. → square
-#    r/r. (as in "r. de") → rue
-# 4. Standardise apartment notation → all become "bus":
-#    box/bte/apt/apt./appartement → bus
-# 5. Remove punctuation: dots, commas, hyphens, parentheses stripped
-# 6. Collapse multiple spaces to single space
-# 7. Strip leading/trailing whitespace
-# 8. Postcode: strip spaces, ensure 4-digit string (zero-pad if needed)
-# 9. House number: extract numeric portion only for exact matching
-#    "12A" → "12a" (keep letter suffix lowercased)
-#    "12 bus 3" → "12 bus 3"
-#    "12/3" → "12 bus 3"
-
-# The normalised matching key is constructed as:
-# "{street_normalised} {house_number_normalised} {postcode}"
-# Example: "hoofdstraat 12a bus 3 2000"
+```
+1. Lowercase everything
+2. Remove accents: unidecode() converts é→e, ü→u, etc.
+3. Expand abbreviations:
+   str/str. → straat
+   av/av./ave → avenue
+   bd/bd. → boulevard
+   pl/pl. → plein
+   sq/sq. → square
+   r/r. → rue
+4. Standardise apartment notation: box/bte/apt/appartement → bus
+5. Remove punctuation (dots, commas, hyphens, parentheses)
+6. Collapse multiple spaces to single space
+7. Strip leading/trailing whitespace
+8. Postcode: 4-digit string, zero-padded
+9. House number: extract numeric base (e.g. "12A" → 12 for comparison; "12/3" → "12 bus 3")
 ```
 
-### Three Matching Methods (applied in order)
+The normalised matching key: `"{street_normalised} {house_number_normalised} {postcode}"`
 
-**Method 1 — Fuzzy Address Matching (Primary, handles ~80% of records)**
+`normalise_street()` applies the above rules to the street name only (no house number, no postcode). Used in component matching.
 
-Library: `rapidfuzz.fuzz.token_sort_ratio`
+`house_number_base()` extracts only the integer portion (`"12A"` → `12`, `"12 bus 3"` → `12`). Used for exact numeric comparison in component matching.
 
-Why token_sort_ratio: word order doesn't matter. "straat hoofdweg 12" and
-"hoofdweg straat 12" score identically. This handles the many cases where KBO
-writes `"Straat De Mol 5"` and SellFi writes `"De Molstraat 5"`.
+### KBO Matching — Component Method
 
-Postcode-blocking: only compare SellFi record against KBO records with the
-**same 4-digit postcode**. This reduces comparisons from ~50k to ~50–100 per record.
+**Why component instead of full-address fuzzy?**
+KBO and SellFi often write the same street name differently (`"Str. De Mol 5"` vs `"De Molstraat 5"`), but the street part and house number are independently matchable. Component matching eliminates false positives from streets with similar names at different numbers.
 
-Thresholds:
-- ≥ 85% → auto-match → `KBO_ACTIVE`
-- 70–84% → review queue → `KBO_REVIEW`
-- < 70% → no match → proceed to Method 2
+**Algorithm:**
+1. Postcode-blocking: only compare within the same 4-digit postcode
+2. For each KBO record in the block, compute street fuzzy score (max of NL and FR variants)
+3. If street score ≥ 85: check house number base. If both sides have a numeric base, they must match exactly (difference = 0)
+4. If street ≥ 85 + house number match (or one side is missing): auto-match with synthetic score 95
 
-**Method 2 — Coordinate Proximity (Fallback for unmatched records)**
+**No review queue:** anything that fails the component threshold goes directly to `KBO_NOT_FOUND` and then the sub-check.
 
-For records where Method 1 scores < 70% but the record has lat/lng coordinates:
-Calculate Haversine distance between SellFi coordinates and KBO address
-(geocode KBO address using a free geocoder like Nominatim/OSM if needed).
+### GM Matching — Same Architecture
 
-- Distance ≤ 30 metres → likely same venue → score as 80% (review queue)
-- Distance 30–100 metres → possible same venue → score as 72% (review queue)
-- Distance > 100 metres → different venue
+Stage 2c mirrors Stage 1 exactly:
+- Method 1: component (street ≥ 85 + exact house number) against the street extracted from `gm_formatted_address`
+- Method 2 (fallback): full `address_normalised` token_sort_ratio ≥ 85
 
-This catches cases where the address was written completely differently but
-the physical location is the same. Common with renovated buildings.
-
-**Method 3 — Name Matching (Last resort, always review queue only)**
-
-For records where both Method 1 and Method 2 fail:
-Compare venue name from SellFi against KBO business name using
-`rapidfuzz.fuzz.partial_ratio`.
-
-- Score ≥ 80% → possible match → always route to **review queue** (never auto-match)
-- Never auto-match on name only — common names like "Café De Kroon" appear dozens
-  of times. Name matching is a signal for human review, not a confidence score.
+A Place result that fails both methods is tagged `GM_NOTFOUND` even if a Places result was returned — the record was found but at a different address.
 
 ---
 
-### Stage 4 OSM Matching — Same Architecture as KBO
+## 7. Combined Tag System
 
-Stage 4 uses an identical three-method waterfall structure to Stage 2, applied to
-the OSM cache instead of KBO. Both stages share the same blocking strategy (postcode),
-the same fuzzy library (`rapidfuzz.fuzz.token_sort_ratio`), and the same threshold
-bands (85/70).
+Every record gets a three-part combined tag in `sellfi_kbo_gm_combined_tag`:
 
-**Key difference from KBO:** OSM nodes are crowd-sourced — only 28.6% originally
-carried `addr:postcode` tags, vs 100% of KBO records. This is solved by
-`derive_postcodes()` in `osm_query.py`, which assigns each untagged node the
-postcode of the nearest Belgian centroid (pgeocode offline dataset). After enrichment,
-100% of OSM nodes are in the postcode index and reachable by Methods 1 and 2.
-
-**`normalise_name()` in `utils/normalise.py`:**
-A companion function to `normalise_address()` used in Stage 4 Method 2 (name fuzzy).
-Applies `unidecode` + lowercase + strip non-alphanumeric characters + collapse spaces.
-Does **not** expand street abbreviations (`str.` → `straat`) — those only make sense
-for addresses, not venue names.
-
-```python
-normalise_name("L'Amnézia")         # → "l amnezia"
-normalise_name("Café De Kroon")     # → "cafe de kroon"
-normalise_name("Brasserie & Co.")   # → "brasserie co"
-normalise_name("'t Staminee")       # → "t staminee"
+```
+SELLFI_<sellfi_status>_<kbo_tag>_<gm_suffix>
 ```
 
----
+**Part 1 — SellFi status (from Stage 0):**
 
-## 7. Decision Tree — All Scenarios
+| Value | Meaning |
+|-------|---------|
+| `ACTIVE` | Open / In creation |
+| `INACTIVE` | Closed / Stop activity |
+| `TEMP_CLOSED` | Temporarily closed |
+| `UNKNOWN` | Blank or unmapped status |
+| `NOTFOUND` | KBO prospect — no SellFi record |
 
-After Stage 2-3-4, every record has a combination of source statuses.
-This table defines what each combination means and which output list it goes to.
+**Part 2 — KBO tag (from Stage 1):**
 
-| ID | Scenario | Contract | GM (SellFi) | KBO | OSM | GM API | Output |
-|----|----------|----------|-------------|-----|-----|--------|--------|
-| **F1** | Real venue, unknown to system | Missing | Null | Active | Missing | Open | Import batch — Critical |
-| **F2** | 3-source confirmed new venue | Missing | Null | Active | Mapped | Open | Import batch — Critical |
-| **F3** | KBO+OSM confirmed, no GM listing | Missing | Null | Active | Mapped | Not found | Import batch — High |
-| **A1** | Existing SellFi venue, fully confirmed | Any | Operational | Active | Mapped | No call | Confirmed active — no action |
-| **A2** | Existing SellFi venue, KBO only | Any | Operational | Active | Missing | No call | Confirmed active — no action |
-| **B1** | Venue closed, SellFi not updated | Blank | Closed | Inactive | Missing | No call | Archive queue — High |
-| **B2** | Conflict: KBO closed, GM open | Blank | Operational | Inactive | Missing | No call | Rep review — investigate restructure |
-| **C1** | Legal restructure — old entity in SellFi | Blank | Operational | Inactive (old) + Active (new at same address) | Mapped | No call | Rep review — update KBO number |
-| **C2** | Possible restructure, uncertain | Blank | Operational | Inactive | Mapped | No call | Rep review — check manually |
-| **I1** | Confirmed Immo lease | Immo | Operational | Active | Mapped | No call | IMMO_EXCLUDE — never prospect |
-| **I2** | Possible Immo — contract blank | Unknown | Operational | Active | Mapped | No call | Proceed with IMMO_UNKNOWN flag |
+| Value | Meaning |
+|-------|---------|
+| `KBO_ACTIVE` | Matched to active KBO record, on-trade NACE |
+| `KBO_INACTIVE` | Matched to stopped/struck-off KBO record |
+| `KBO_ACTIVE_WRONGNACE` | Matched to active KBO record, non-target NACE |
+| `KBO_NOTFOUND` | No KBO record found at this address |
+
+**Part 3 — GM suffix (from Stage 2c):**
+
+| Value | Meaning |
+|-------|---------|
+| `GM_ACTIVE` | Google Maps: OPERATIONAL |
+| `GM_INACTIVE` | Google Maps: CLOSED_PERMANENTLY |
+| `GM_TEMPCLOSED` | Google Maps: CLOSED_TEMPORARILY |
+| `GM_NOTFOUND` | Not found in Google Maps (or address mismatch) |
+
+**Key tag combinations and their meaning:**
+
+| Combined tag | Interpretation | Output list |
+|---|---|---|
+| `SELLFI_ACTIVE_KBO_ACTIVE_GM_ACTIVE` | Confirmed active — in SellFi, in KBO, open on GM | No action needed |
+| `SELLFI_ACTIVE_KBO_INACTIVE_GM_INACTIVE` | Stale closed record | **Archive Queue** |
+| `SELLFI_NOTFOUND_KBO_ACTIVE_GM_ACTIVE` | Net-new confirmed prospect | **Import Batch** |
+| `SELLFI_NOTFOUND_KBO_ACTIVE_GM_INACTIVE` | KBO active but GM shows closed | **Review List** |
+| `SELLFI_NOTFOUND_KBO_ACTIVE_GM_NOTFOUND` | KBO active, not found on GM | **Review List** |
 
 ---
 
 ## 8. Output Specifications
 
-All output CSVs should contain the **full set of columns** from the pipeline
-state at the end, not just a subset. This makes it easy to investigate any record.
+**Output List 1 — Archive Queue** (`output/1_archive_queue.csv`):
+Records matching tag `SELLFI_ACTIVE_KBO_INACTIVE_GM_INACTIVE`.
+These are SellFi venues that both KBO and GM confirm are closed. Safe to archive.
 
-Minimum columns in all outputs:
-```
-poc_id, venue_name, country, market, postcode, street_name, house_number,
-city, cluster, account_type, sellfi_status, contract_type, gm_status,
-lat, lng, phone, pipeline_tag, review_flag, confidence_score,
-possible_duplicate, kbo_enterprise_number, kbo_nace_code, kbo_match_score,
-osm_found, place_id, confidence_level, immo_flag, notes
-```
+**Output List 2 — SellFi Import Batch** (`output/2_sellfi_import_batch.csv`):
+Records matching tag `SELLFI_NOTFOUND_KBO_ACTIVE_GM_ACTIVE`.
+Net-new venues confirmed active by KBO and Google Maps. Added columns:
+- `confidence_level`: "High"
+- `suggested_cluster`: "P1"
+- `spot_check_needed`: False
 
-The `notes` column should contain a human-readable explanation of why the record
-received its tag. Example: "KBO match score 94% — auto-matched. OSM amenity=bar
-found at 23m. No SellFi record — new prospect."
+**Output List 3 — Rep Review List** (`output/3_rep_review_list.csv`):
+Records matching tags `SELLFI_NOTFOUND_KBO_ACTIVE_GM_INACTIVE` or `SELLFI_NOTFOUND_KBO_ACTIVE_GM_NOTFOUND`.
+KBO shows these as active prospects, but GM is either closed or can't find them. Added column:
+- `spot_check_result`: blank — rep fills this in
+
+**Pipeline Summary** (`output/pipeline_summary.txt`):
+Counts + coverage metrics + stakeholder narrative. Includes:
+- METRIC-01: Stale Closed Rate (target ≤ 5%)
+- METRIC-02: Prospect Data Completion Rate (target ≥ 80%)
+- METRIC-03: Pipeline Automation Rate (target ≥ 85%)
+
+All output CSVs contain the full set of pipeline columns for traceability.
 
 ---
 
 ## 9. How to Run
 
-### Option A — Run all stages at once
+### Step 0 — Prepare data (run once per new export)
 ```bash
-cd antwerp_pilot/
-python scripts/run_pipeline.py
+python scripts/prepare_sellfi.py
+python scripts/prepare_kbo.py
 ```
 
-### Option B — Run stage by stage (recommended for first run)
+### Option A — Full pipeline with live Google Maps API
 ```bash
-python scripts/stage0_special_cases_handling.py
-python scripts/stage2_kbo_match.py
-python scripts/stage4_osm_check.py
-python scripts/stage5a_gm_validate.py  # only if you have Google API key
-python scripts/stage5b_phone_enrichment.py  # optional
-python scripts/stage6_output.py
+python scripts/special_case_handling.py
+python scripts/stage1_kbo_match.py
+python scripts/stage2a_prepare_gm.py   # enriches from existing gm_status column
+python scripts/stage2b_gm_fetch.py     # calls Places API (costs money)
+python scripts/stage2c_gm_match.py     # address-match the raw results
+python scripts/stage3_output.py
 ```
 
-Each script reads from the previous stage's output in `data/processed/` and writes
-its own output there. If a stage fails, you can re-run it without rerunning
-everything before it.
-
-### Option C — Test with sample data first
-Before running on the full SellFi export, test with a small sample:
+### Option B — Simulate without API key (recommended for first run / testing)
 ```bash
-python scripts/run_pipeline.py --sample 50
+python scripts/special_case_handling.py
+python scripts/stage1_kbo_match.py
+python scripts/simulate_stage2_gm.py   # replaces stages 2b + 2c, free
+python scripts/stage3_output.py
 ```
-This runs the full pipeline on the first 50 records only. Validates the logic
-without waiting for the full run and without burning API credits.
+
+Each script reads from the previous stage's output in `data/processed/` and writes its own output there. If a stage fails, you can re-run it without rerunning earlier stages.
 
 ---
 
-## 10. What to Ask Claude Code to Build
+## 10. API Keys and Credentials
 
-Copy-paste these prompts to Claude Code in order. Each prompt builds one part.
+### Google Places API
 
----
+Needed for Stage 2b (`stage2b_gm_fetch.py`). Not needed for the simulation path.
 
-**Prompt 1 — Project setup:**
-```
-Create the folder structure defined in the README for the Antwerp pilot project.
-Create requirements.txt with the listed dependencies.
-Create a .gitignore that ignores .env, data/raw/, data/processed/, and output/.
-Create an empty .env file with a placeholder for GOOGLE_PLACES_API_KEY.
-```
-
----
-
-**Prompt 2 — Normalisation utility:**
-```
-Create scripts/utils/normalise.py.
-It should contain a function called normalise_address(street, house_number, postcode)
-that applies all the normalisation rules defined in Section 6 of the README:
-lowercase, unidecode, expand abbreviations (str→straat, av→avenue, etc.),
-standardise bus/box/apt notation, remove punctuation, collapse spaces, strip whitespace.
-Return a single normalised string: "{street_normalised} {house_number_normalised} {postcode}".
-Include unit tests at the bottom of the file with the before/after examples from the README.
-```
-
----
-
-**Prompt 3 — KBO preparation helper:**
-```
-Create scripts/prepare_kbo.py.
-Write a script that fetches KBO data from CBEAPI.be (https://cbeapi.be) for:
-  - NACE codes: 5630, 5610, 5510, 9311
-  - Postcodes: 2000, 2018, 2020, 2030, 2040, 2050, 2060, 2100, 2140, 2170, 2180, 2600, 2610, 2660
-  - Include both Active and Stopped status records (Stopped needed for sub-check in Stage 2b)
-The script should:
-1. Call the CBEAPI.be API for each NACE code + postcode combination
-2. Combine all results into one dataframe
-3. Deduplicate on enterprise_number
-4. Select and standardise columns to: enterprise_number, status, start_date, stop_date,
-   street_name, house_number, postcode, city, nace_code
-5. Apply normalise_address() from utils/normalise.py to create an address_normalised column
-6. Write to data/raw/kbo_antwerp.csv
-Log count per NACE code, count per postcode, count Active vs Stopped.
-```
-
----
-
-**Prompt 4 — Stage 0:**
-```
-Create scripts/stage0_special_cases_handling.py following the Stage 0 specification
-in Section 5 of the README exactly.
-The SellFi export columns are: POC Number, POC Name, Country, Zip/Postal Code,
-Street Name, House Number, City, POC Cluster, Account Type, Status,
-Contract Type, GoogleMap Status, Geolocation (Latitude), Geolocation (Longitude),
-Phone Number.
-Rename to snake_case as specified. Add market, pipeline_tag, review_flag,
-confidence_score columns. Normalise sellfi_status. Filter to Antwerp postcodes.
-Apply normalise_address() to create address_normalised.
-Log all counts to console.
-```
-
----
-
----
-
-**Prompt 5 — Fuzzy matching (Stage 2):**
-```
-Create scripts/stage2_kbo_match.py and scripts/utils/fuzzy_match.py.
-The fuzzy_match.py utility should implement the three matching methods from
-Section 6 of the README using rapidfuzz.fuzz.token_sort_ratio.
-stage2_kbo_match.py should:
-1. Load SellFi records from stage0 output and KBO from data/raw/kbo_antwerp.csv
-2. Group both by postcode for blocking
-3. For each SellFi record, find the best KBO match within the same postcode
-4. Apply the 85/70 thresholds to assign KBO_ACTIVE, KBO_REVIEW, KBO_NOT_FOUND
-5. Run Step 3b sub-check on KBO_NOT_FOUND records
-6. Add kbo_enterprise_number, kbo_nace_code, kbo_match_score columns
-7. Log counts per tag and save to data/processed/stage2_kbo_matched.csv
-```
-
----
-
-**Prompt 7 — OSM check (Stage 4):**
-```
-Create scripts/stage4_osm_check.py and scripts/utils/osm_query.py.
-
-osm_query.py should contain a function load_osm_cache(filepath) that reads
-a GeoJSON file exported from overpass-turbo.eu and converts it to a list of
-{lat, lng, name, amenity} dicts. This is the pre-downloaded OSM cache.
-
-stage4_osm_check.py should:
-1. Check if data/processed/osm_antwerp_cache.json exists. If not, print instructions:
-   "Please download the OSM cache manually from overpass-turbo.eu using the query in README.md
-   and save as data/processed/osm_antwerp_cache.json"
-2. Load the OSM cache using osm_query.load_osm_cache()
-3. For each record from Stage 2 that needs OSM check (not IMMO_EXCLUDE,
-   KBO_INACTIVE, KBO_WRONG_NACE), find the nearest OSM amenity using Haversine distance
-4. If OSM amenity found within 50 metres → OSM_FOUND, else OSM_MISSING
-5. Apply the combined tag logic:
-   KBO_ACTIVE + OSM_FOUND → CONFIRMED_ACTIVE
-   KBO_ACTIVE + OSM_MISSING → KBO_ONLY
-   KBO_MISSING + OSM_FOUND → KBO_MISSING_OSM_FOUND (high-confidence new prospect)
-   KBO_MISSING + OSM_MISSING → KBO_MISSING_OSM_MISSING (needs spot-check)
-6. Add columns: osm_found (bool), osm_distance_m (float), osm_name (str)
-7. Save to data/processed/stage4_osm_checked.csv. Log all tag counts.
-```
-
----
-
----
-
-**Prompt 8 — Stage 5 — DEFERRED (not built in pilot):**
-```
-Stage 5a (Google Maps validation) and Stage 5b (phone enrichment) are NOT built
-in the Antwerp pilot. They are deferred to after budget approval.
-Do not create stage5a_gm_validate.py or stage5b_phone_enrichment.py yet.
-The pipeline runs Stages 0–4 and 6 only. The final input to Stage 6 is the
-output of Stage 4 (data/processed/stage4_osm_checked.csv).
-```
-
----
-
-**Prompt 9 — Final output (Stage 6):**
-```
-Create scripts/stage6_output.py.
-The input is data/processed/stage4_osm_checked.csv (Stage 4 output — no Stage 5 in pilot).
-Route all records to the four output CSVs as specified in Stage 6 of the README.
-Output list 2 (SellFi import batch) should contain KBO_MISSING_OSM_FOUND and
-KBO_MISSING_OSM_MISSING records — these are the new prospect candidates.
-Calculate and print ALL metrics defined in the pipeline_summary.txt template in the README,
-including all 5 success metrics (Baseline-01/02/03, METRIC-01 through METRIC-05).
-Write the full summary to both console and output/pipeline_summary.txt.
-Include the filled-in stakeholder narrative template at the bottom of the summary file.
-```
-
----
-
-**Prompt 10 — Master runner:**
-```
-Create scripts/run_pipeline.py that runs stages 0, 3, 4, and 6 in order.
-(Stage 5 is not in the pilot — skip it entirely.)
-Add a --sample N flag that runs on only the first N records (for testing).
-Add a --skip-kbo flag that skips stage 3 (uses existing stage0 output, for re-runs
-where KBO data hasn't changed).
-Check at startup that all required input files exist:
-  data/raw/sellfi_full/sellfi_export.csv  (produced by prepare_sellfi.py)
-  data/raw/kbo_antwerp.csv
-  data/processed/osm_antwerp_cache.json
-If any are missing, print clear instructions for where to get each file.
-Print timing for each stage and total runtime at the end.
-After each stage, print: "Stage X complete: N records processed, top tag: [tag] ({pct}%)"
-```
-
----
-
-## 11. API Keys and Credentials
-
-### Google Places API — NOT NEEDED FOR THE PILOT
-
-Stage 5 (the only stage that calls the Google Places API) is deferred to after
-budget approval. You do not need a Google API key to run the Antwerp pilot.
-
-When Stage 5 is eventually built, you will need to:
 1. Go to https://console.cloud.google.com
-2. Create a project, enable "Places API", create a restricted API key
+2. Create a project, enable "Places API (New)", create a restricted API key
 3. Add to `.env`: `GOOGLE_PLACES_API_KEY=AIza...`
-4. Estimated pilot cost when Stage 5 runs: ~$3–7 (within Google's $200 free monthly credit)
+4. Estimated cost: ~$0.017 per uncached text search call
 
-### KBO / CBEAPI.be
-No API key needed. CBEAPI.be is a free public service.
-URL: https://cbeapi.be
+> **Cost estimate:** Matched SellFi records where `gm_status` is already populated cost nothing. For the KBO prospects dataset (venues not in SellFi), every record is a new API call. With ~145,000 KBO prospects, full enrichment would cost ~$2,500. Run Stage 2a first — it processes SellFi records from the export's existing data at zero cost. Budget Stage 2b separately.
 
-### OSM Overpass Turbo
-No API key needed. Manual export from the web UI.
-URL: https://overpass-turbo.eu
-
-**OSM export steps (do this before running Stage 4):**
-1. Go to https://overpass-turbo.eu
-2. Paste and run this query:
-```
-[out:json];
-area[name="Antwerpen"]->.a;
-(
-  node[amenity=bar](area.a);
-  node[amenity=pub](area.a);
-  node[amenity=cafe](area.a);
-  node[amenity=restaurant](area.a);
-);
-out body;
-```
-3. Click **Export → Download as GeoJSON**
-4. Save the file as `data/processed/osm_antwerp_cache.json`
+### KBO / KBO Open Data
+No API key. Download manually from the KBO Open Data portal.
+Extract the ZIP to `data/raw/kbo_full/` before running `prepare_kbo.py`.
 
 ---
 
-## 12. Known Limitations for the Pilot
+## 11. Known Limitations
 
-**What the pilot will NOT cover — by design:**
+1. **KBO export contains active enterprises only.** Stopped/cancelled enterprises are absent. Closure is detected via `address_struck_off_date` (struck-off address within an otherwise active enterprise) or via the GM status. The `KBO_INACTIVE` tag catches these struck-off addresses.
 
-1. **Stage 5 (Google Maps new API calls)** — explicitly excluded. `KBO_MISSING_OSM_FOUND`
-   records go into the discovery list based on KBO + OSM evidence alone. `KBO_MISSING_OSM_MISSING`
-   records go to the manual spot-check queue. GM validation and phone enrichment happen
-   after budget approval.
+2. **House number exact match only.** The component method requires exact house number equality. Venues where SellFi and KBO disagree on the house number (e.g. "12" vs "12A") will fall through to `KBO_NOTFOUND` and sub-check. The sub-check uses full address fuzzy match and may recover them.
 
-2. **NL / KVK matching** — pilot is BE only. KVK API integration is Phase 2.
+3. **GM match depends on Places returning a Belgian address.** If the Places API returns a result from outside Belgium or with a missing postcode, `stage2c_gm_match.py` will tag it `GM_NOTFOUND` (address mismatch). The record goes to the review list.
 
-3. **Competitor detection** — `current_brewer` field analysis is not in this pilot.
+4. **NL / KVK matching** — pipeline is BE only. KVK API integration is Phase 2.
 
-4. **Volume model scoring** — new venues from KBO cannot be scored by the existing ML
-   volume model (it requires a SellFi record). New venues are tagged `VOLUME_UNKNOWN`.
+5. **Competitor detection** — `current_brewer` field analysis is not in this pipeline.
 
-5. **Full Immo blacklist** — the pilot relies on `Contract Type` in the SellFi export only.
-   Most Antwerp records will be `IMMO_UNKNOWN` — this is expected and documented.
+6. **Volume model scoring** — new KBO prospects cannot be scored by the volume model (it requires a SellFi record). New venues are left without a volume estimate.
 
-**Interpreting the results:**
-
-`KBO_MISSING` does not mean every venue is definitely a new prospect. Some operate
-informally, have moved, or have wrong addresses in SellFi. The manual spot-check of
-the top 20–30 `KBO_MISSING_OSM_MISSING` records calibrates the false-positive rate
-and gives the pilot credibility with stakeholders.
-
-The Visibility % is a floor. KBO NACE 5610/5630/5510/9311 includes some venues that
-are not beer-relevant. The spot-check will indicate how much adjustment is needed.
-
-**The pilot's job is to produce the numbers that justify Stage 5 budget — not to
-produce a production-ready prospect list.** The discovery list it generates is
-directional evidence, not a final import batch.
+7. **`CONTRACT_CONSTRAIN` covers both Immo and Competitor Owned.** These records are excluded from the KBO matching and appear in neither output list. Confirm contract type with the rep on first visit before importing.
 
 ---
 
-*README version: May 2026 | Adjusted to Pilot Plan tab — Stages 0–4 only, zero budget,
-14 Antwerp postcodes, NACE 5630+5610+5510+9311, Stage 5 deferred to post-budget approval.*
+*README version: June 2026 | Belgium full-market pipeline, Stages 0–1–2a–2b–2c–3, Google Maps enrichment included.*
